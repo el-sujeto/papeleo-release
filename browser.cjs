@@ -26,8 +26,12 @@ function classify(error) {
   const message = evidence(error)
   if (error?.code === 'ERR_ASSERTION') return 'assertion'
   if (error?.code === 'MODULE_NOT_FOUND') return 'module-unavailable'
-  if (/no usable sandbox|sandboxing failed|failed to move to new namespace|user namespaces|apparmor.*denied/i.test(message))
-    return 'sandbox-or-namespace'
+  if (/apparmor="DENIED".*operation="userns_create"/i.test(message))
+    return 'apparmor-userns-denied'
+  if (/(?:failed to move to new namespace|userns_create|user namespace creation).*(?:operation not permitted|permission denied|EPERM|EACCES)/i.test(message))
+    return 'namespace-denied'
+  if (/no usable sandbox|sandboxing failed|failed to move to new namespace|user namespaces/i.test(message))
+    return 'sandbox-warning'
   if (/pthread_create|thread constructor failed/i.test(message)) return 'thread-creation'
   if (/executable doesn.t exist|missing dependencies|shared libraries/i.test(message))
     return 'browser-installation'
@@ -215,7 +219,7 @@ async function checkSandbox(browser) {
 async function run(engine, log, pw) {
   const {stage, issue} = log
   stage('launch')
-  const b = await pw[engine].launch(engine === 'chromium' ? {chromiumSandbox:true,channel:'chromium'} : {})
+  const b = await pw[engine].launch(engine === 'chromium' ? {chromiumSandbox:true,channel:'chrome'} : {})
   let completed = false
   try {
     if (engine === 'chromium') {

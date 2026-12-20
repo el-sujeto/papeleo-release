@@ -11,7 +11,7 @@ test "$(id -u)" != 0
 source ./images.sh
 
 # Use the integrity-checked CLI for Ubuntu dependencies. Keep the approved
-# browser bytes rather than resolving a new archive from a CDN.
+# WebKit bytes rather than resolving a new archive from a CDN.
 echo 'browser stage=native-dependencies'
 node_bin=$(command -v node)
 [[ "$node_bin" == /opt/* || "$node_bin" == /usr/* ]]
@@ -20,6 +20,13 @@ cli=(env -i PATH=/usr/bin:/bin:/usr/sbin HOME=/tmp LANG=C.UTF-8
      "$node_bin" browser/node_modules/playwright-core/cli.js)
 test "$("${cli[@]}" --version)" = 'Version 1.66.1'
 "${cli[@]}" install-deps chromium webkit
+echo 'browser stage=chrome-provenance'
+[[ ${ImageVersion:-} =~ ^[0-9]+([.][0-9]+)*$ ]]
+echo "browser runner-image=$ImageVersion"
+test -x /opt/google/chrome/chrome
+chrome_package=$(dpkg-query -W -f='${Version}' google-chrome-stable)
+[[ $chrome_package =~ ^[0-9]+([.][0-9]+){3}(-[0-9]+)?$ ]]
+echo "browser chrome-stable-package=$chrome_package"
 echo 'browser stage=verified-browser-cache'
 cache=$(docker create --network none "$PW" true)
 trap 'docker rm "$cache" >/dev/null' EXIT

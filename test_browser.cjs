@@ -13,15 +13,19 @@ test('only fixed error categories reach the log', t => {
   t.mock.method(console,'log',line=>output.push(line))
   const log = diagnostics('chromium')
   log.stage('launch')
-  log.fail(new Error('Failed to move to new namespace: '+sentinel))
+  log.fail(new Error('Failed to move to new namespace: Operation not permitted '+sentinel))
   assert.deepEqual(output,[
     'browser engine=chromium stage=launch',
-    'browser engine=chromium stage=launch failure=sandbox-or-namespace'
+    'browser engine=chromium stage=launch failure=namespace-denied'
   ])
   assert.throws(()=>diagnostics(sentinel))
   for (const [message,category] of [
-    ['No usable sandbox!','sandbox-or-namespace'],
-    ['Chromium sandboxing failed!','sandbox-or-namespace'],
+    ['No usable sandbox!','sandbox-warning'],
+    ['Chromium sandboxing failed!','sandbox-warning'],
+    ['No usable sandbox! ... user namespaces with AppArmor','sandbox-warning'],
+    ['Chromium sandboxing failed!\nFailed to move to new namespace: errno = Operation not permitted','namespace-denied'],
+    ['No usable sandbox!\napparmor="DENIED" operation="userns_create"','apparmor-userns-denied'],
+    ['No usable sandbox!\napparmor="DENIED" operation="open"','sandbox-warning'],
     ['pthread_create','thread-creation'],['EROFS','read-only-filesystem'],
     ['EACCES','permission'],['SIGBUS','unexpected-error'],
     ['Executable doesn\'t exist','browser-installation'],
@@ -46,13 +50,13 @@ test('instrumentation observes blocked requests before native delivery',async()=
   assert.deepEqual([...context.attempts],['fetch','fetch','fetch','beacon','xhr'])
 })
 
-test('sandboxed Chromium never retries a refused launch',async()=>{
+test('sandboxed Chrome Stable never retries a refused launch',async()=>{
   const calls = []
   const chromium = {async launch(options){calls.push(options); throw new Error('No usable sandbox!')}}
   const stages = []
   await assert.rejects(run('chromium',{stage:x=>stages.push(x)},{chromium}),/No usable sandbox/)
   assert.deepEqual(stages,['launch'])
-  assert.deepEqual(calls,[{chromiumSandbox:true,channel:'chromium'}])
+  assert.deepEqual(calls,[{chromiumSandbox:true,channel:'chrome'}])
 })
 
 test('control failure survives a second error during close',async()=>{
@@ -92,7 +96,7 @@ test('closure stays separate from timeout, nested errors and signal evidence', t
     [{message:'chrome_crashpad_handler: --database is required'},'crash-handler'],
     [{logs:['Failed to create profile directory']},'writable-directory'],
     [{signal:'SIGKILL'},'unexpected-error'],
-    [{message:'Failed to move to new namespace'},'sandbox-or-namespace']
+    [{message:'Failed to move to new namespace'},'sandbox-warning']
   ]) assert.equal(classify(new Error(closed,{cause})),label)
   const cyclic = new Error(closed)
   cyclic.cause = cyclic
@@ -160,6 +164,9 @@ test('native execution preserves both engines, isolation and existing gates',()=
   assert.match(script,/NetworkNamespacePath=\/proc\/\$pid\/ns\/net/)
   assert.match(script,/docker create --network none "\$PW" true/)
   assert.match(script,/install-deps chromium webkit/)
+  assert.ok(script.includes('browser runner-image=$ImageVersion'))
+  assert.ok(script.includes('dpkg-query') && script.includes('google-chrome-stable'))
+  assert.ok(script.includes('browser chrome-stable-package=$chrome_package'))
   for(const value of ['DynamicUser=yes','NoNewPrivileges=yes','CapabilityBoundingSet=',
     'TemporaryFileSystem=\/run:ro','ProtectHome=tmpfs','BindReadOnlyPaths=','env -i'])
     assert.ok(script.includes(value))
