@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+d=$(mktemp -d /tmp/probe.XXXXXX)
+trap 'rm -f "$d/health" "$d/release" "$d/index.html" && rmdir "$d"' EXIT
+base=http://127.0.0.1:8080
+wget -q -T 1 -O "$d/health" "$base/healthz"
+test "$(cat "$d/health")" = ok
+wget -q -T 1 -O "$d/release" "$base/release.json"
+cmp "$d/release" /opt/release.json
+wget -q -T 1 -O "$d/index.html" "$base/"
+cd "$d"
+grep '  index\.html$' /opt/assets.sha256 > /dev/null
+grep '  index\.html$' /opt/assets.sha256 | sha256sum -c -

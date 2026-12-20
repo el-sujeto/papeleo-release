@@ -1,0 +1,25 @@
+name: papeleo
+services:
+  web:
+    image: ${PAPELEO_IMAGE:?verified image required}
+    pull_policy: never
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"]
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 128
+    restart: unless-stopped
+    ports: ["127.0.0.1:18080:8080/tcp"]
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/check-release"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+networks:
+  private:
+    internal: true

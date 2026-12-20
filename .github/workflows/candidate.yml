@@ -1,0 +1,56 @@
+name: Isolated candidate
+on:
+  workflow_dispatch:
+    inputs:
+      kit:
+        description: Independently approved full release kit SHA
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: isolated-candidate
+  cancel-in-progress: false
+jobs:
+  first:
+    if: github.repository == 'el-sujeto/papeleo-release' && github.ref == 'refs/heads/main' && github.sha == inputs.kit && github.actor == github.repository_owner && github.triggering_actor == github.actor && github.run_attempt == 1
+    environment: candidate-review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - id: build
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          ./build.sh
+          echo "digest=$(sha256sum assets.sha256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+  second:
+    needs: first
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: candidate-review
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - env:
+          FIRST: ${{ needs.first.outputs.digest }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          ./build.sh
+          test "$(sha256sum assets.sha256 | cut -d' ' -f1)" = "$FIRST"
+          ./package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate-${{ github.sha }}-${{ github.run_id }}
+          path: export/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

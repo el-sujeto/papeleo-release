@@ -1,0 +1,272 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs/promises')
+const pw = require('playwright-core')
+const base = 'http://127.0.0.1:8080'
+const marker = 'SYNTH_ONLY_8137'
+// Observe the call before native CSP enforcement or Playwright routing.
+// Record categories only. No raw document values are logged.
+function instrument() {
+  window.attempts = []
+  window.violations = 0
+  document.addEventListener('securitypolicyviolation',()=>window.violations++)
+  function record(kind, url, method, body) {
+    const u = new URL(url,location.href)
+    if(u.origin !== location.origin || u.search || u.hash || method !== 'GET' || body)
+      window.attempts.push(kind)
+  }
+  const nativeFetch = window.fetch
+  window.fetch = function(input, init) {
+    record('fetch',input instanceof Request ? input.url : input,
+      init?.method || input?.method || 'GET',init?.body || input?.body)
+    return nativeFetch.apply(this, arguments)
+  }
+  const open = XMLHttpRequest.prototype.open
+  XMLHttpRequest.prototype.open = function(method,url) {
+    record('xhr',url,method)
+    return open.apply(this,arguments)
+  }
+  const beacon = Navigator.prototype.sendBeacon
+  Navigator.prototype.sendBeacon = function() {
+    window.attempts.push('beacon')
+    return beacon.apply(this,arguments)
+  }
+  for(const name of ['WebSocket','EventSource','RTCPeerConnection']) {
+    if(window[name]) window[name] = new Proxy(window[name],{construct(target,args){
+      window.attempts.push(name)
+      return Reflect.construct(target,args)
+    }})
+  }
+}
+
+async function controls(b) {
+  const c = await b.newContext({serviceWorkers:'block'})
+  await c.addInitScript(instrument)
+  let blocked = 0, delivered = 0, missing = 0
+  const p = await c.newPage()
+  await c.route('**/*', r=>{
+    const req = r.request()
+    const url = new URL(req.url())
+    if(url.origin!==base || url.search || req.method()!=='GET') {
+      blocked++
+      return r.abort()
+    }
+    if(url.pathname==='/reader.worker.js') {
+      missing++
+      return r.abort()
+    }
+    return r.continue()
+  })
+  c.on('response',r=>{
+    const u = new URL(r.url())
+    if(u.origin!==base || u.search || r.request().method()!=='GET') delivered++
+  })
+  await p.goto(base+'/')
+  await p.evaluate(async mark=>{
+    await Promise.allSettled([
+      fetch('https://probe.invalid/'+mark),
+      fetch('/?probe='+mark),fetch('/',{method:'POST',body:mark})
+    ])
+    navigator.sendBeacon('/beacon',mark)
+  },marker)
+  await p.waitForFunction(()=>window.violations>0)
+  // Avoid assuming when the browser flushes sendBeacon.
+  await p.waitForTimeout(300)
+  assert.deepEqual(await p.evaluate(()=>window.attempts),['fetch','fetch','fetch','beacon'])
+  assert.ok(blocked>=2)
+  const failed = await p.evaluate(async()=>{
+    try {
+      const fixture = await sample(['Forest'])
+      const doc = await reader(new Blob([await fixture.save()]))
+      await doc.destroy()
+      return false
+    } catch { return true }
+  })
+  assert.ok(failed && missing>0)
+  await c.close()
+  assert.equal(delivered,0)
+}
+
+async function run(engine) {
+  const b = await pw[engine].launch(engine === 'chromium' ? {chromiumSandbox:true,channel:'chromium'} : {})
+  try {
+    await controls(b)
+    const c = await b.newContext({acceptDownloads:true, serviceWorkers:'block'})
+    const allow = new Set((await fs.readFile('/kit/expected','utf8')).trim().split('\n').map(x=>'/'+x))
+    allow.add('/')
+    const seen = new Set(), failures = [], pending = []
+    function check(req) {
+      const u = new URL(req.url())
+      if (['blob:','data:'].includes(u.protocol)) return true
+      return u.origin===base && !u.username && !u.password && !u.search && !u.hash &&
+        allow.has(u.pathname) && req.method()==='GET' && req.postDataBuffer()===null
+    }
+    c.on('request', r=>{
+      if (!check(r) || r.url().includes(marker)) failures.push('request')
+      seen.add(new URL(r.url()).pathname)
+      pending.push(r.allHeaders().then(h=>{
+        if (JSON.stringify(h).includes(marker) || h.cookie) failures.push('header')
+      }).catch(()=>failures.push('headers unavailable')))
+    })
+    await c.route('**/*',r=>check(r.request()) ? r.continue() : r.abort())
+    c.on('response', r=>{if(r.status()>=400) failures.push('http')})
+    c.on('page', p=>{
+      p.on('websocket',()=>failures.push('socket'))
+      p.on('pageerror',()=>failures.push('script'))
+      p.on('console',m=>{if(m.type()==='error'||m.text().includes(marker)) failures.push('console')})
+    })
+    await c.addInitScript(instrument)
+    const p = await c.newPage()
+    p.setDefaultTimeout(15000)
+    const workers = []
+    p.on('worker',w=>workers.push(w.url()))
+    await p.goto(base+'/')
+    const open = name=>p.locator('#grid').getByText(name,{exact:true}).click()
+    const close = async ()=>{
+      await p.click('#close')
+      await p.waitForFunction(()=>!document.querySelector('dialog').open &&
+        document.querySelector('#pick').onchange===null)
+    }
+    const download = async ()=>{
+      await p.click('#go')
+      const [d] = await Promise.all([p.waitForEvent('download'),p.click('#output a[download]')])
+      assert.equal(await d.failure(),null)
+      return fs.readFile(await d.path())
+    }
+    const input = Buffer.from(await p.evaluate(async mark=>{
+      const doc = await sample(['Coast','Forest','Desert'])
+      doc.getPages().forEach((pg,i)=>pg.setWidth(403+i))
+      doc.setTitle(mark)
+      doc.getPage(0).drawText(mark,{x:20,y:80,size:10})
+      return Array.from(await doc.save())
+    },marker))
+    const select = ()=>p.setInputFiles('#pick',{name:marker+'.pdf',mimeType:'application/pdf',buffer:input})
+    await open('Split PDF')
+    await select()
+    await close()
+    await open('Extract text')
+    await select()
+    assert.ok((await download()).toString().includes(marker))
+    await close()
+    const ordered = await p.evaluate(async bytes=>{
+      const src = new File([new Uint8Array(bytes)],'synthetic.pdf')
+      const rot = await produce('rotate',[src],[],'270')
+      const out = await produce('order',[rot],[2,0])
+      return Array.from(new Uint8Array(await out.arrayBuffer()))
+    },Array.from(input))
+    await open('Split PDF')
+    await p.setInputFiles('#pick',{name:marker+'.pdf',mimeType:'application/pdf',buffer:Buffer.from(ordered)})
+    const zip = await download()
+    const result = await p.evaluate(async ({zip,src,original})=>{
+      const files = fflate.unzipSync(new Uint8Array(zip))
+      const names = ['page-0001.pdf','page-0002.pdf']
+      if(JSON.stringify(Object.keys(files))!==JSON.stringify(names)) throw Error('ZIP names')
+      async function pixels(bytes,n) {
+        const d = await reader(new Blob([bytes]))
+        try { return (await draw(await d.getPage(n),72)).toDataURL() }
+        finally { await d.destroy() }
+      }
+      const expected = await Promise.all([1,2].map(n=>pixels(new Uint8Array(src),n)))
+      if(expected[0]===expected[1]) throw Error('fixture')
+      const originalDoc = await reader(new Blob([new Uint8Array(original)]))
+      const orderedDoc = await reader(new Blob([new Uint8Array(src)]))
+      try {
+        for(const [i,n,title] of [[0,3,'Desert'],[1,1,'Coast']]) {
+          const pg = await originalDoc.getPage(n)
+          const txt = (await pg.getTextContent()).items.map(x=>x.str).join(' ')
+          if(!txt.includes(title)) throw Error('source title')
+          const orderedPage = await orderedDoc.getPage(i+1)
+          const actual = (await orderedPage.getTextContent()).items.map(x=>x.str).join(' ')
+          if(txt!==actual) throw Error('page identity')
+        }
+      } finally { await originalDoc.destroy(); await orderedDoc.destroy() }
+      async function verify(parts, geometry=true) {
+        for(let i=0;i<2;i++) {
+          const d = await PDFLib.PDFDocument.load(parts[i])
+          if(d.getPageCount()!==1) return false
+          const pg = d.getPage(0)
+          if((geometry && pg.getWidth()!==[405,403][i]) || pg.getRotation().angle!==270 ||
+             await pixels(parts[i],1)!==expected[i]) return false
+        }
+        return true
+      }
+      const [a,b] = names.map(k=>files[k])
+      return [await verify([a,b]),await verify([a,a]),await verify([b,b]),await verify([b,a]),
+              await verify([a,a],false),await verify([b,a],false)]
+    },{zip:Array.from(zip),src:ordered,original:Array.from(input)})
+    assert.deepEqual(result,[true,false,false,false,false,false])
+    assert.ok(seen.has('/reader.worker.js') && workers.some(x=>x.endsWith('/reader.worker.js')))
+    await close()
+    await open('Fill PDF forms')
+    await p.click('#example')
+    await p.locator('#fields input').first().fill(marker)
+    const filled = await download()
+    assert.equal(await p.evaluate(async bytes=>
+      (await PDFLib.PDFDocument.load(new Uint8Array(bytes))).getForm().getTextField('Traveler').getText(),
+      Array.from(filled)),marker)
+    await close()
+    await open('Watermark PDF')
+    await select()
+    await p.locator('#settings input[name=label]').fill(marker)
+    await p.waitForSelector('#settings img[src^="data:image/png"]')
+    await close()
+    await open('Merge PDF')
+    await p.click('#example')
+    const merged = await download()
+    assert.equal(await p.evaluate(async bytes=>
+      (await PDFLib.PDFDocument.load(new Uint8Array(bytes))).getPageCount(),
+      Array.from(merged)),5)
+    await close()
+    await open('PDF to PNG')
+    await select()
+    const png = await download()
+    assert.ok(await p.evaluate(bytes=>{
+      const entries = Object.values(fflate.unzipSync(new Uint8Array(bytes)))
+      return entries.length===3 && entries.every(x=>x.slice(0,8).join(',')==='137,80,78,71,13,10,26,10')
+    },Array.from(png)))
+    await close()
+    for(const kind of ['malformed','locked','oversize']) {
+      await open('Organize PDF')
+      await p.evaluate(async kind=>{
+        let bytes = new Uint8Array([0])
+        if(kind==='oversize') bytes = new Uint8Array(90*1024*1024+1)
+        if(kind==='locked') {
+          const doc = await sample(['Lake'])
+          // Synthetic encryption marker exercises the refusal path without a password.
+          doc.context.trailerInfo.Encrypt = doc.context.register(doc.context.obj({Filter:'Standard'}))
+          bytes = await doc.save({useObjectStreams:false})
+        }
+        const dt = new DataTransfer()
+        dt.items.add(new File([bytes],'fixture.pdf',{type:'application/pdf'}))
+        const input = document.querySelector('#pick')
+        input.files = dt.files
+        input.dispatchEvent(new Event('change'))
+      },kind)
+      await p.waitForFunction(()=>document.querySelector('[role=status]').textContent.length>0)
+      const msg = await p.textContent('[role=status]')
+      assert.match(msg,kind==='locked' ? /Unlock/ : kind==='oversize' ? /90 MB/ : /Could not process/)
+      assert.ok(await p.isDisabled('#go'))
+      await close()
+    }
+    await p.waitForTimeout(1000)
+    assert.deepEqual(await p.evaluate(()=>window.attempts),[])
+    assert.deepEqual(await p.evaluate(async()=>[
+      window.violations,localStorage.length,sessionStorage.length,
+      (await indexedDB.databases()).length,(await caches.keys()).length
+    ]),[0,0,0,0,0])
+    assert.deepEqual(await c.cookies(),[])
+    await p.reload()
+    assert.deepEqual(await p.evaluate(async()=>[
+      localStorage.length,sessionStorage.length,(await indexedDB.databases()).length,
+      (await caches.keys()).length,document.body.innerText.includes('SYNTH_ONLY_8137')
+    ]),[0,0,0,0,false])
+    assert.deepEqual(await p.evaluate(()=>[window.attempts.length,window.violations]),[0,0])
+    await c.close()
+    await Promise.all(pending)
+    assert.deepEqual(failures,[])
+    const path = pw[engine].executablePath()
+    const hash = require('node:crypto').createHash('sha256')
+    for await(const chunk of require('node:fs').createReadStream(path)) hash.update(chunk)
+    console.log(engine,b.version(),hash.digest('hex'),'passed')
+  } finally { await b.close() }
+}
+run('chromium').then(()=>run('webkit')).catch(()=>{console.error('candidate failed');process.exitCode=1})
