@@ -4,26 +4,47 @@ const base = 'http://127.0.0.1:8080'
 const marker = 'SYNTH_ONLY_8137'
 
 // Log fixed categories only. Never print raw errors, URLs, request data or stacks.
+function evidence(error) {
+  // Bound cause traversal, including cycles. Raw diagnostics stay in memory.
+  const text = []
+  for (let e = error, depth = 0; e && depth < 6; e = e.cause, depth++) {
+    for (const value of [e.name,e.code,e.message,e.signal,e.stderr,...(Array.isArray(e.logs) ? e.logs.slice(-16) : [])])
+      if (typeof value === 'string') text.push(value.slice(0,65536))
+  }
+  return text.join('\n')
+}
+
+function observations(message) {
+  const result = []
+  if (/Target .* closed|browser has been closed|page crashed/i.test(message)) result.push('browser-closed')
+  for (const signal of ['SIGTRAP','SIGSYS','SIGABRT','SIGKILL','SIGSEGV','SIGBUS','SIGILL','SIGTERM'])
+    if (new RegExp('\\b'+signal+'\\b').test(message)) result.push(signal)
+  return result
+}
+
 function classify(error) {
-  const message = typeof error?.message === 'string' ? error.message : ''
+  const message = evidence(error)
   if (error?.code === 'ERR_ASSERTION') return 'assertion'
   if (error?.code === 'MODULE_NOT_FOUND') return 'module-unavailable'
-  if (/no usable sandbox|sandboxing failed|failed to move to new namespace|user namespaces/i.test(message))
+  if (/no usable sandbox|sandboxing failed|failed to move to new namespace|user namespaces|apparmor.*denied/i.test(message))
     return 'sandbox-or-namespace'
   if (/pthread_create|thread constructor failed/i.test(message)) return 'thread-creation'
   if (/executable doesn.t exist|missing dependencies|shared libraries/i.test(message))
     return 'browser-installation'
   if (/EROFS|read-only file system/i.test(message)) return 'read-only-filesystem'
+  if (/ENOSPC|out of memory/i.test(message)) return 'memory-or-space'
+  if (/crashpad.*(required|failed|error)|fatal.*crashpad/i.test(message)) return 'crash-handler'
+  if (/failed to create .*director|cannot create .*director|user data directory.*(failed|writable)/i.test(message))
+    return 'writable-directory'
   if (/EACCES|EPERM|permission denied|operation not permitted/i.test(message)) return 'permission'
-  if (/ENOSPC|out of memory|SIGBUS/i.test(message)) return 'memory-or-space'
+  if (/fatal.*zygote|zygote.*(fatal|failed)/i.test(message)) return 'zygote'
   if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(message)) return 'connection-refused'
-  if (/Target .* closed|browser has been closed|page crashed/i.test(message)) return 'browser-closed'
-  if (error?.name === 'TimeoutError' || /timeout .*exceeded/i.test(message)) return 'timeout'
+  if (/TimeoutError|timeout .*exceeded/i.test(message)) return 'timeout'
   if (/ZIP names/.test(message)) return 'split-zip-names'
   if (/source title|page identity/.test(message)) return 'split-identity'
   if (/Error: fixture(\n|$)/.test(message)) return 'split-fixture'
-  if (/worker/i.test(message)) return 'worker'
-  if (/download/i.test(message)) return 'download'
+  if (/worker/i.test(message) && !/Target .* closed/i.test(message)) return 'worker'
+  if (/download/i.test(message) && !/Target .* closed/i.test(message)) return 'download'
   if (error?.name === 'TypeError') return 'type-error'
   return 'unexpected-error'
 }
@@ -39,6 +60,8 @@ function diagnostics(engine) {
       console.log(prefix + ' stage=' + current)
     },
     fail(error) {
+      for (const label of observations(evidence(error)))
+        console.error(prefix + ' stage=' + current + ' observation=' + label)
       console.error(prefix + ' stage=' + current + ' failure=' + classify(error))
     },
     issue(label) {
@@ -139,17 +162,72 @@ async function controls(b, stage) {
   assert.equal(delivered,0)
 }
 
+function checkBoundary({uid, groups, status, net, expected, links, routes}) {
+  assert.ok(uid > 0 && groups.length > 0 && groups.every(id=>id===uid))
+  assert.match(status,/^NoNewPrivs:\s+1$/m)
+  for (const cap of ['Eff','Prm','Bnd','Amb'])
+    assert.match(status,new RegExp('^Cap'+cap+':\\s+0+$','m'))
+  assert.match(expected,/^net:\[\d+\]$/)
+  assert.equal(net,expected)
+  assert.deepEqual(links.map(x=>x.ifname),['lo'])
+  assert.ok(routes.every(r=>r.dev==='lo' && (
+    /^(127\.|::1(?:\/128)?$)/.test(r.dst) ||
+    (r.type==='multicast' && ['224.0.0.0/4','ff00::/8'].includes(r.dst))
+  )))
+}
+
+async function preflight(expected,stage) {
+  const {execFileSync} = require('node:child_process')
+  const ip = (...args)=>JSON.parse(execFileSync('ip',['-j',...args],{stdio:['ignore','pipe','pipe']}))
+  checkBoundary({
+    uid:process.getuid(),groups:process.getgroups(),
+    status:await fs.readFile('/proc/self/status','utf8'),
+    net:await fs.readlink('/proc/self/ns/net'),expected,
+    links:ip('link','show'),
+    routes:['-4','-6'].flatMap(f=>ip(f,'route','show','table','all'))
+  })
+  stage('credential-boundary')
+  assert.ok(!Object.keys(process.env).some(k=>/proxy|token|^GITHUB_|^RUNNER_/i.test(k)))
+  for (const path of ['/home/runner','/run/docker.sock','/var/run/docker.sock','/run/dbus/system_bus_socket',
+                       '/run/systemd/resolve/io.systemd.Resolve','/run/systemd/private'])
+    await assert.rejects(fs.stat(path),{code:'ENOENT'})
+  await assert.rejects(fs.access(__dirname,fs.constants.W_OK),error=>
+    ['EROFS','EACCES'].includes(error.code))
+  stage('loopback-health')
+  const response = await fetch(base+'/healthz',{redirect:'error',signal:AbortSignal.timeout(5000)})
+  assert.equal(response.status,200)
+  assert.equal(await response.text(),'ok\n')
+}
+
+async function checkSandbox(browser) {
+  const page = await browser.newPage()
+  await page.goto('chrome://sandbox/',{waitUntil:'domcontentloaded',timeout:15000})
+  const rows = page.locator('#sandbox-status tr')
+  await rows.first().waitFor({state:'attached',timeout:10000})
+  const status = await rows.evaluateAll(items=>Object.fromEntries(
+    items.map(row=>Array.from(row.cells,cell=>cell.textContent.trim()))))
+  assert.equal(status['Layer 1 Sandbox'],'Namespace')
+  for (const key of ['PID namespaces','Network namespaces','Seccomp-BPF sandbox'])
+    assert.equal(status[key],'Yes')
+  await page.close()
+}
+
 async function run(engine, log, pw) {
   const {stage, issue} = log
   stage('launch')
   const b = await pw[engine].launch(engine === 'chromium' ? {chromiumSandbox:true,channel:'chromium'} : {})
   let completed = false
   try {
+    if (engine === 'chromium') {
+      stage('renderer-sandbox')
+      await checkSandbox(b)
+      console.log('browser engine=chromium renderer=namespace seccomp=active')
+    }
     await controls(b, stage)
     stage('functional-context')
     const c = await b.newContext({acceptDownloads:true, serviceWorkers:'block'})
     stage('asset-allowlist')
-    const allow = new Set((await fs.readFile('/kit/expected','utf8')).trim().split('\n').map(x=>'/'+x))
+    const allow = new Set((await fs.readFile(__dirname+'/expected','utf8')).trim().split('\n').map(x=>'/'+x))
     allow.add('/')
     const seen = new Set(), failures = new Set(), pending = []
     function report(label) {
@@ -373,6 +451,13 @@ async function run(engine, log, pw) {
   stage('passed')
 }
 
+async function main(engine,log) {
+  log.stage('native-boundary')
+  await preflight(process.argv[3],log.stage)
+  log.stage('load-playwright')
+  await run(engine,log,require('playwright-core'))
+}
+
 if (require.main === module) {
   const engine = process.argv[2]
   if (!['chromium','webkit'].includes(engine)) {
@@ -386,11 +471,10 @@ if (require.main === module) {
     }
     process.once('uncaughtException',fatal)
     process.once('unhandledRejection',fatal)
-    log.stage('load-playwright')
-    run(engine,log,require('playwright-core')).catch(error=>{
+    main(engine,log).catch(error=>{
       log.fail(error)
       process.exitCode = 1
     })
   }
 }
-module.exports = {classify, diagnostics, instrument, run}
+module.exports = {classify, diagnostics, instrument, run, checkBoundary, checkSandbox}

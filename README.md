@@ -6,7 +6,7 @@ Manual experiment for public source [547a630](https://github.com/el-sujeto/papel
 
 Use only standard public GitHub-hosted Ubuntu x64 VMs. Check free capacity and paid usage controls first. Require an independently reviewed full kit commit, frozen main, no untrusted writers, and an existing candidate-review environment restricted to main with a human reviewer. Missing environments can be auto-created unprotected. Verify effective rules outside the workflow before every dispatch. The dispatch input is a consistency check. Whoever can edit the workflow or act through an authorized account may bypass in-repository checks. Keep release acceptance independent.
 
-Both jobs use fresh runners and check out the same exact kit. GitHub-hosted runners and host tools are mutable. Record versions. The runner has internet and disposable daemon access. Package acquisition permits fixed registry URLs with no redirects. Source execution is nonroot, network-disabled, read-only except output and temporary space, without socket or credentials. Chromium and WebKit share only loopback with an unpublished nginx fixture. Do not relax sandboxing to obtain a pass.
+Both jobs use fresh runners and check out the same exact kit. GitHub-hosted runners and host tools are mutable. Record versions. The runner has internet and disposable daemon access. Package acquisition permits fixed registry URLs with no redirects. Source execution is nonroot, network-disabled, read-only except output and temporary space, without socket or credentials. Native Chromium and WebKit share only loopback with an unpublished nginx fixture. Do not relax sandboxing to obtain a pass.
 
 ## Inputs
 
@@ -16,9 +16,13 @@ Both jobs use fresh runners and check out the same exact kit. GitHub-hosted runn
 
 ## Tests and output
 
-Run `node --test test_browser.cjs` for offline harness checks. In the candidate job, Chromium and WebKit run sequentially in separate nonroot containers. Chromium requires sandboxing and the [Playwright 1.66.1 seccomp profile](https://github.com/microsoft/playwright/blob/v1.66.1/utils/docker/seccomp_profile.json). The runner fetches the profile over HTTPS and verifies its SHA-256 before use. This replaces the browser container's Docker default filter with the upstream allowlist, including namespace creation. WebKit retains Docker's default filter. Neither engine shares host IPC. There is no less restricted retry.
+Run `node --test test_browser.cjs` for offline harness checks. Only the second disposable runner invokes native-browser.sh, after the manifest comparison and candidate health check.
 
-Read the last engine, stage and failure category together. A failure during container startup can precede any JavaScript output. Observations identify disallowed activity without dumping request details. A launch category is a diagnostic hint. Only a passed stage after browser close marks engine success. Do not enable raw browser debug output or upload traces to public logs.
+The integrity-verified Playwright 1.66.1 CLI runs its standard `install-deps chromium webkit` command as the runner. This can use the runner's existing sudo for Ubuntu package installation. The CLI and current signed package sources are trusted for setup. The runner's Node and system libraries are mutable. We avoid a second browser download by copying /ms-playwright from a never-started container of the pinned Noble image. Only the browser cache is used. There is no npx resolution or fallback download.
+
+Each engine runs in a separate transient systemd service with a dynamic unprivileged identity, an empty capability set, no privilege escalation, private temporary storage, a read-only test directory and a minimal environment. The runner uses its existing authority to join only the isolated nginx network namespace. The harness requires that namespace, loopback-only interfaces and routes, no exposed runner home or control sockets, and working local health. Native execution shares the disposable VM kernel and host libraries. Never run this launcher on a persistent host.
+
+Chromium must pass its internal renderer namespace and seccomp checks before handling fixtures. Do not disable sandboxing or change runner-wide namespace policy if this fails. Both engines must pass. Read the engine, last stage, observations and failure category together. A closure or signal alone does not establish a cause. Raw stderr, traces and documents do not belong in public logs or artifacts.
 
 browser.cjs exercises synthetic PDFs, rendered page identity, duplicate and swap rejection, errors, forms, exports, previews and privacy controls. The locked fixture simulates an encryption marker. Chromium and WebKit automation cannot establish physical Safari behavior. Pre-call instrumentation, CSP events and request interception are complementary. They cannot prove all browser internals or worker activity are observable.
 
