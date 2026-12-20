@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const vm = require('node:vm')
 const {spawnSync} = require('node:child_process')
-const {classify, diagnostics, instrument, run, checkBoundary, checkSandbox} = require('./browser.cjs')
+const {classify, diagnostics, instrument, run, checkBoundary, checkSandbox, executableFor} = require('./browser.cjs')
 const sentinel = 'SYNTH_ONLY_8137 ::warning::do-not-print /private/fixture'
 
 test('only fixed error categories reach the log', t => {
@@ -48,6 +48,12 @@ test('instrumentation observes blocked requests before native delivery',async()=
   ])`,context)
   vm.runInContext("new Navigator().sendBeacon('/'); new XMLHttpRequest().open('POST','/')",context)
   assert.deepEqual([...context.attempts],['fetch','fetch','fetch','beacon','xhr'])
+})
+
+test('hash the Stable channel binary and the pinned WebKit executable',()=>{
+  const pw = {chromium:{executablePath:()=>'/bundled/chromium'},webkit:{executablePath:()=>'/bundled/webkit'}}
+  assert.equal(executableFor('chromium',pw),'/opt/google/chrome/chrome')
+  assert.equal(executableFor('webkit',pw),'/bundled/webkit')
 })
 
 test('sandboxed Chrome Stable never retries a refused launch',async()=>{

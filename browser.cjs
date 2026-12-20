@@ -216,6 +216,11 @@ async function checkSandbox(browser) {
   await page.close()
 }
 
+function executableFor(engine, pw) {
+  // Playwright's executablePath() always selects the default bundled browser.
+  return engine === 'chromium' ? '/opt/google/chrome/chrome' : pw[engine].executablePath()
+}
+
 async function run(engine, log, pw) {
   const {stage, issue} = log
   stage('launch')
@@ -438,12 +443,12 @@ async function run(engine, log, pw) {
     await Promise.all(pending)
     assert.equal(failures.size,0)
     stage('executable-hash')
-    const path = pw[engine].executablePath()
+    const path = executableFor(engine, pw)
     const hash = require('node:crypto').createHash('sha256')
     for await(const chunk of require('node:fs').createReadStream(path)) hash.update(chunk)
     const version = b.version()
     assert.match(version,/^[0-9]+(?:[.][0-9]+){1,4}$/)
-    console.log(engine,version,hash.digest('hex'))
+    console.log(engine === 'chromium' ? 'chrome '+path : engine,version,hash.digest('hex'))
     completed = true
   } finally {
     if (completed) stage('browser-close')
@@ -481,4 +486,4 @@ if (require.main === module) {
     })
   }
 }
-module.exports = {classify, diagnostics, instrument, run, checkBoundary, checkSandbox}
+module.exports = {classify, diagnostics, instrument, run, checkBoundary, checkSandbox, executableFor}

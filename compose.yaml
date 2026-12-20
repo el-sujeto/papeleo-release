@@ -22,4 +22,5 @@ services:
       retries: 3
 networks:
   private:
-    internal: true
+    driver: bridge
+    enable_ipv6: false
