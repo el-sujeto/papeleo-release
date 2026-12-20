@@ -1,8 +1,52 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
-const pw = require('playwright-core')
 const base = 'http://127.0.0.1:8080'
 const marker = 'SYNTH_ONLY_8137'
+
+// Log fixed categories only. Never print raw errors, URLs, request data or stacks.
+function classify(error) {
+  const message = typeof error?.message === 'string' ? error.message : ''
+  if (error?.code === 'ERR_ASSERTION') return 'assertion'
+  if (error?.code === 'MODULE_NOT_FOUND') return 'module-unavailable'
+  if (/no usable sandbox|sandboxing failed|failed to move to new namespace|user namespaces/i.test(message))
+    return 'sandbox-or-namespace'
+  if (/pthread_create|thread constructor failed/i.test(message)) return 'thread-creation'
+  if (/executable doesn.t exist|missing dependencies|shared libraries/i.test(message))
+    return 'browser-installation'
+  if (/EROFS|read-only file system/i.test(message)) return 'read-only-filesystem'
+  if (/EACCES|EPERM|permission denied|operation not permitted/i.test(message)) return 'permission'
+  if (/ENOSPC|out of memory|SIGBUS/i.test(message)) return 'memory-or-space'
+  if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(message)) return 'connection-refused'
+  if (/Target .* closed|browser has been closed|page crashed/i.test(message)) return 'browser-closed'
+  if (error?.name === 'TimeoutError' || /timeout .*exceeded/i.test(message)) return 'timeout'
+  if (/ZIP names/.test(message)) return 'split-zip-names'
+  if (/source title|page identity/.test(message)) return 'split-identity'
+  if (/Error: fixture(\n|$)/.test(message)) return 'split-fixture'
+  if (/worker/i.test(message)) return 'worker'
+  if (/download/i.test(message)) return 'download'
+  if (error?.name === 'TypeError') return 'type-error'
+  return 'unexpected-error'
+}
+
+function diagnostics(engine) {
+  if (!['chromium','webkit'].includes(engine)) throw new Error('Unsupported engine')
+  let current = 'bootstrap'
+  const prefix = 'browser engine=' + engine
+  return {
+    stage(name) {
+      // Only code-owned labels may be supplied here.
+      current = name
+      console.log(prefix + ' stage=' + current)
+    },
+    fail(error) {
+      console.error(prefix + ' stage=' + current + ' failure=' + classify(error))
+    },
+    issue(label) {
+      console.error(prefix + ' stage=' + current + ' observation=' + label)
+    },
+  }
+}
+
 // Observe the call before native CSP enforcement or Playwright routing.
 // Record categories only. No raw document values are logged.
 function instrument() {
@@ -38,7 +82,8 @@ function instrument() {
   }
 }
 
-async function controls(b) {
+async function controls(b, stage) {
+  stage('control-context')
   const c = await b.newContext({serviceWorkers:'block'})
   await c.addInitScript(instrument)
   let blocked = 0, delivered = 0, missing = 0
@@ -60,7 +105,9 @@ async function controls(b) {
     const u = new URL(r.url())
     if(u.origin!==base || u.search || r.request().method()!=='GET') delivered++
   })
+  stage('control-navigation')
   await p.goto(base+'/')
+  stage('control-attempts')
   await p.evaluate(async mark=>{
     await Promise.allSettled([
       fetch('https://probe.invalid/'+mark),
@@ -68,11 +115,14 @@ async function controls(b) {
     ])
     navigator.sendBeacon('/beacon',mark)
   },marker)
+  stage('control-csp')
   await p.waitForFunction(()=>window.violations>0)
-  // Avoid assuming when the browser flushes sendBeacon.
-  await p.waitForTimeout(300)
+  stage('control-instrumentation')
+  // Attempts are recorded synchronously even if the beacon is queued.
   assert.deepEqual(await p.evaluate(()=>window.attempts),['fetch','fetch','fetch','beacon'])
+  stage('control-interception')
   assert.ok(blocked>=2)
+  stage('control-worker-block')
   const failed = await p.evaluate(async()=>{
     try {
       const fixture = await sample(['Forest'])
@@ -81,19 +131,31 @@ async function controls(b) {
       return false
     } catch { return true }
   })
-  assert.ok(failed && missing>0)
+  assert.ok(missing>0)
+  stage('control-worker-rejection')
+  assert.ok(failed)
+  stage('control-no-delivery')
   await c.close()
   assert.equal(delivered,0)
 }
 
-async function run(engine) {
+async function run(engine, log, pw) {
+  const {stage, issue} = log
+  stage('launch')
   const b = await pw[engine].launch(engine === 'chromium' ? {chromiumSandbox:true,channel:'chromium'} : {})
+  let completed = false
   try {
-    await controls(b)
+    await controls(b, stage)
+    stage('functional-context')
     const c = await b.newContext({acceptDownloads:true, serviceWorkers:'block'})
+    stage('asset-allowlist')
     const allow = new Set((await fs.readFile('/kit/expected','utf8')).trim().split('\n').map(x=>'/'+x))
     allow.add('/')
-    const seen = new Set(), failures = [], pending = []
+    const seen = new Set(), failures = new Set(), pending = []
+    function report(label) {
+      if (!failures.has(label)) issue(label)
+      failures.add(label)
+    }
     function check(req) {
       const u = new URL(req.url())
       if (['blob:','data:'].includes(u.protocol)) return true
@@ -101,24 +163,25 @@ async function run(engine) {
         allow.has(u.pathname) && req.method()==='GET' && req.postDataBuffer()===null
     }
     c.on('request', r=>{
-      if (!check(r) || r.url().includes(marker)) failures.push('request')
+      if (!check(r) || r.url().includes(marker)) report('request')
       seen.add(new URL(r.url()).pathname)
       pending.push(r.allHeaders().then(h=>{
-        if (JSON.stringify(h).includes(marker) || h.cookie) failures.push('header')
-      }).catch(()=>failures.push('headers unavailable')))
+        if (JSON.stringify(h).includes(marker) || h.cookie) report('header')
+      }).catch(()=>report('headers-unavailable')))
     })
     await c.route('**/*',r=>check(r.request()) ? r.continue() : r.abort())
-    c.on('response', r=>{if(r.status()>=400) failures.push('http')})
+    c.on('response', r=>{if(r.status()>=400) report('http')})
     c.on('page', p=>{
-      p.on('websocket',()=>failures.push('socket'))
-      p.on('pageerror',()=>failures.push('script'))
-      p.on('console',m=>{if(m.type()==='error'||m.text().includes(marker)) failures.push('console')})
+      p.on('websocket',()=>report('socket'))
+      p.on('pageerror',()=>report('script'))
+      p.on('console',m=>{if(m.type()==='error'||m.text().includes(marker)) report('console')})
     })
     await c.addInitScript(instrument)
     const p = await c.newPage()
     p.setDefaultTimeout(15000)
     const workers = []
     p.on('worker',w=>workers.push(w.url()))
+    stage('app-navigation')
     await p.goto(base+'/')
     const open = name=>p.locator('#grid').getByText(name,{exact:true}).click()
     const close = async ()=>{
@@ -126,12 +189,17 @@ async function run(engine) {
       await p.waitForFunction(()=>!document.querySelector('dialog').open &&
         document.querySelector('#pick').onchange===null)
     }
-    const download = async ()=>{
+    const download = async operation=>{
+      stage(operation+'-process')
       await p.click('#go')
-      const [d] = await Promise.all([p.waitForEvent('download'),p.click('#output a[download]')])
+      const link = p.locator('#output a[download]')
+      await link.waitFor({state:'visible'})
+      stage(operation+'-download')
+      const [d] = await Promise.all([p.waitForEvent('download'),link.click()])
       assert.equal(await d.failure(),null)
       return fs.readFile(await d.path())
     }
+    stage('synthetic-input')
     const input = Buffer.from(await p.evaluate(async mark=>{
       const doc = await sample(['Coast','Forest','Desert'])
       doc.getPages().forEach((pg,i)=>pg.setWidth(403+i))
@@ -140,22 +208,29 @@ async function run(engine) {
       return Array.from(await doc.save())
     },marker))
     const select = ()=>p.setInputFiles('#pick',{name:marker+'.pdf',mimeType:'application/pdf',buffer:input})
+    stage('cancel')
     await open('Split PDF')
     await select()
     await close()
+    stage('text-select')
     await open('Extract text')
     await select()
-    assert.ok((await download()).toString().includes(marker))
+    const text = await download('text')
+    stage('text-content')
+    assert.ok(text.toString().includes(marker))
     await close()
+    stage('rotate-reorder')
     const ordered = await p.evaluate(async bytes=>{
       const src = new File([new Uint8Array(bytes)],'synthetic.pdf')
       const rot = await produce('rotate',[src],[],'270')
       const out = await produce('order',[rot],[2,0])
       return Array.from(new Uint8Array(await out.arrayBuffer()))
     },Array.from(input))
+    stage('split-select')
     await open('Split PDF')
     await p.setInputFiles('#pick',{name:marker+'.pdf',mimeType:'application/pdf',buffer:Buffer.from(ordered)})
-    const zip = await download()
+    const zip = await download('split')
+    stage('split-render')
     const result = await p.evaluate(async ({zip,src,original})=>{
       const files = fflate.unzipSync(new Uint8Array(zip))
       const names = ['page-0001.pdf','page-0002.pdf']
@@ -193,38 +268,52 @@ async function run(engine) {
       return [await verify([a,b]),await verify([a,a]),await verify([b,b]),await verify([b,a]),
               await verify([a,a],false),await verify([b,a],false)]
     },{zip:Array.from(zip),src:ordered,original:Array.from(input)})
-    assert.deepEqual(result,[true,false,false,false,false,false])
-    assert.ok(seen.has('/reader.worker.js') && workers.some(x=>x.endsWith('/reader.worker.js')))
+    stage('split-oracle')
+    assert.equal(result[0],true)
+    stage('split-negative-controls')
+    assert.deepEqual(result.slice(1),[false,false,false,false,false])
+    stage('worker-evidence')
+    assert.ok(seen.has('/reader.worker.js'))
+    stage('worker-event')
+    assert.ok(workers.some(x=>x.endsWith('/reader.worker.js')))
     await close()
+    stage('forms-select')
     await open('Fill PDF forms')
     await p.click('#example')
     await p.locator('#fields input').first().fill(marker)
-    const filled = await download()
+    const filled = await download('forms')
+    stage('forms-content')
     assert.equal(await p.evaluate(async bytes=>
       (await PDFLib.PDFDocument.load(new Uint8Array(bytes))).getForm().getTextField('Traveler').getText(),
       Array.from(filled)),marker)
     await close()
+    stage('watermark-preview')
     await open('Watermark PDF')
     await select()
     await p.locator('#settings input[name=label]').fill(marker)
     await p.waitForSelector('#settings img[src^="data:image/png"]')
     await close()
+    stage('merge-select')
     await open('Merge PDF')
     await p.click('#example')
-    const merged = await download()
+    const merged = await download('merge')
+    stage('merge-content')
     assert.equal(await p.evaluate(async bytes=>
       (await PDFLib.PDFDocument.load(new Uint8Array(bytes))).getPageCount(),
       Array.from(merged)),5)
     await close()
+    stage('png-select')
     await open('PDF to PNG')
     await select()
-    const png = await download()
+    const png = await download('png')
+    stage('png-content')
     assert.ok(await p.evaluate(bytes=>{
       const entries = Object.values(fflate.unzipSync(new Uint8Array(bytes)))
       return entries.length===3 && entries.every(x=>x.slice(0,8).join(',')==='137,80,78,71,13,10,26,10')
     },Array.from(png)))
     await close()
     for(const kind of ['malformed','locked','oversize']) {
+      stage('reject-'+kind)
       await open('Organize PDF')
       await p.evaluate(async kind=>{
         let bytes = new Uint8Array([0])
@@ -247,6 +336,7 @@ async function run(engine) {
       assert.ok(await p.isDisabled('#go'))
       await close()
     }
+    stage('privacy-before-reload')
     await p.waitForTimeout(1000)
     assert.deepEqual(await p.evaluate(()=>window.attempts),[])
     assert.deepEqual(await p.evaluate(async()=>[
@@ -254,19 +344,53 @@ async function run(engine) {
       (await indexedDB.databases()).length,(await caches.keys()).length
     ]),[0,0,0,0,0])
     assert.deepEqual(await c.cookies(),[])
+    stage('privacy-after-reload')
     await p.reload()
     assert.deepEqual(await p.evaluate(async()=>[
       localStorage.length,sessionStorage.length,(await indexedDB.databases()).length,
       (await caches.keys()).length,document.body.innerText.includes('SYNTH_ONLY_8137')
     ]),[0,0,0,0,false])
     assert.deepEqual(await p.evaluate(()=>[window.attempts.length,window.violations]),[0,0])
+    stage('request-audit')
     await c.close()
     await Promise.all(pending)
-    assert.deepEqual(failures,[])
+    assert.equal(failures.size,0)
+    stage('executable-hash')
     const path = pw[engine].executablePath()
     const hash = require('node:crypto').createHash('sha256')
     for await(const chunk of require('node:fs').createReadStream(path)) hash.update(chunk)
-    console.log(engine,b.version(),hash.digest('hex'),'passed')
-  } finally { await b.close() }
+    const version = b.version()
+    assert.match(version,/^[0-9]+(?:[.][0-9]+){1,4}$/)
+    console.log(engine,version,hash.digest('hex'))
+    completed = true
+  } finally {
+    if (completed) stage('browser-close')
+    try { await b.close() } catch (error) {
+      if (completed) throw error
+      issue('cleanup-failed')
+    }
+  }
+  stage('passed')
 }
-run('chromium').then(()=>run('webkit')).catch(()=>{console.error('candidate failed');process.exitCode=1})
+
+if (require.main === module) {
+  const engine = process.argv[2]
+  if (!['chromium','webkit'].includes(engine)) {
+    console.error('browser stage=bootstrap failure=invalid-engine')
+    process.exitCode = 1
+  } else {
+    const log = diagnostics(engine)
+    const fatal = error => {
+      log.fail(error)
+      process.exit(1)
+    }
+    process.once('uncaughtException',fatal)
+    process.once('unhandledRejection',fatal)
+    log.stage('load-playwright')
+    run(engine,log,require('playwright-core')).catch(error=>{
+      log.fail(error)
+      process.exitCode = 1
+    })
+  }
+}
+module.exports = {classify, diagnostics, instrument, run}

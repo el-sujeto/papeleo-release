@@ -16,6 +16,10 @@ Both jobs use fresh runners and check out the same exact kit. GitHub-hosted runn
 
 ## Tests and output
 
+Run `node --test test_browser.cjs` for offline harness checks. In the candidate job, Chromium and WebKit run sequentially in separate nonroot containers. Chromium requires sandboxing and the [Playwright 1.66.1 seccomp profile](https://github.com/microsoft/playwright/blob/v1.66.1/utils/docker/seccomp_profile.json). The runner fetches the profile over HTTPS and verifies its SHA-256 before use. This replaces the browser container's Docker default filter with the upstream allowlist, including namespace creation. WebKit retains Docker's default filter. Neither engine shares host IPC. There is no less restricted retry.
+
+Read the last engine, stage and failure category together. A failure during container startup can precede any JavaScript output. Observations identify disallowed activity without dumping request details. A launch category is a diagnostic hint. Only a passed stage after browser close marks engine success. Do not enable raw browser debug output or upload traces to public logs.
+
 browser.cjs exercises synthetic PDFs, rendered page identity, duplicate and swap rejection, errors, forms, exports, previews and privacy controls. The locked fixture simulates an encryption marker. Chromium and WebKit automation cannot establish physical Safari behavior. Pre-call instrumentation, CSP events and request interception are complementary. They cannot prove all browser internals or worker activity are observable.
 
 rollback.sh is for an empty disposable runner only. It tests HTTP, limits, restart and a corrupt-index image, then times restoration and full asset reads. The fixture uses a single loopback port. A missing ingress route, unavailable sandbox, incompatible archive or failed assertion blocks export. No production recovery inference.

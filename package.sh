@@ -28,11 +28,24 @@ docker run -d --name isolated-web --network none --read-only \
   --cpus 0.5 --memory 256m --pids-limit 128 "$IMAGE_ID"
 trap 'docker rm -f isolated-web >/dev/null' EXIT
 timeout 30 sh -ec 'until docker exec isolated-web /usr/local/bin/check-release; do sleep 1; done'
+echo 'browser stage=profile-fetch'
+curl -q -fsS --proto '=https' --max-time 30 --max-filesize 32768 \
+  -o playwright-seccomp.json \
+  https://raw.githubusercontent.com/microsoft/playwright/v1.66.1/utils/docker/seccomp_profile.json
+echo 'cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849  playwright-seccomp.json' | sha256sum -c -
 cp browser.cjs browser/test.cjs
-docker run --rm --network container:isolated-web --read-only --user pwuser \
-  --cap-drop ALL --security-opt no-new-privileges --shm-size 512m \
-  --tmpfs /tmp:rw,nosuid,nodev,size=1g -e HOME=/tmp -e PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-  -v "$PWD/browser:/kit:ro" --entrypoint node "$PW" /kit/test.cjs
+for engine in chromium webkit; do
+  profile=()
+  if [[ "$engine" == chromium ]]; then
+    profile=(--security-opt "seccomp=$PWD/playwright-seccomp.json")
+  fi
+  echo "browser engine=$engine stage=container-start"
+  docker run --rm --init --network container:isolated-web --read-only --user pwuser \
+    --cap-drop ALL --security-opt no-new-privileges "${profile[@]}" --shm-size 512m \
+    --tmpfs /tmp:rw,nosuid,nodev,size=1g,mode=1777 -e HOME=/tmp -e PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    -v "$PWD/browser:/kit:ro" --entrypoint node "$PW" /kit/test.cjs "$engine"
+done
+echo 'browser stage=nginx-log-check'
 docker logs isolated-web > runtime.log 2>&1
 test ! -s runtime.log
 docker stop isolated-web
