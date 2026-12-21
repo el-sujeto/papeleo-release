@@ -46,6 +46,82 @@ def members(tar, layer=False):
         yield name, tar.extractfile(item).read(), item
 
 
+def docker_json(value):
+    # Go encoding/json uses compact UTF-8 and HTML escaping.
+    text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+    for ch in '<>&\u2028\u2029':
+        text = text.replace(ch, '\\u%04x' % ord(ch))
+    return text.encode()
+
+
+def v1_records(conf):
+    """Reconstruct Moby 28 tarexport's compatibility records from verified inputs."""
+    # container.Config field order and zero values matter to image/v1.CreateID.
+    empty = dict(Hostname='', Domainname='', User='', AttachStdin=False,
+                 AttachStdout=False, AttachStderr=False, Tty=False, OpenStdin=False,
+                 StdinOnce=False, Env=None, Cmd=None, Image='', Volumes=None,
+                 WorkingDir='', Entrypoint=None, OnBuild=None, Labels=None)
+    order = ('Hostname Domainname User AttachStdin AttachStdout AttachStderr ExposedPorts '
+             'Tty OpenStdin StdinOnce Env Cmd Healthcheck ArgsEscaped Image Volumes '
+             'WorkingDir Entrypoint NetworkDisabled MacAddress OnBuild Labels StopSignal '
+             'StopTimeout Shell').split()
+    config = empty | conf['config']
+    config = {k:config[k] for k in order if k in empty or config.get(k)}
+    for k in ('ExposedPorts','Labels'):
+        if config.get(k):
+            config[k] = dict(sorted(config[k].items()))
+    if 'Healthcheck' in config:
+        fields = 'Test Interval Timeout StartPeriod StartInterval Retries'.split()
+        config['Healthcheck'] = {k:config['Healthcheck'][k] for k in fields
+                                 if config['Healthcheck'].get(k)}
+
+    ids = conf['rootfs']['diff_ids']
+    parent = chain = None
+    for i, diff in enumerate(ids):
+        chain = diff if not chain else digest((chain + ' ' + diff).encode())
+        meta = {'created':'1970-01-01T00:00:00Z', 'container_config':empty}
+        if i == len(ids)-1:
+            meta = {k:conf[k] for k in ('comment','created','container','docker_version',
+                                        'author','architecture','variant','os') if conf.get(k)}
+            meta['created'] = conf.get('created')
+            meta['container_config'] = empty
+            meta['config'] = config
+        # CreateID sorts the outer map only. Intermediate OS is set afterwards.
+        identity = dict(meta, layer_id=chain)
+        if parent:
+            identity['parent'] = parent
+        current = digest(docker_json(dict(sorted(identity.items()))))
+        record = {'id':current[7:]}
+        if parent:
+            record['parent'] = parent[7:]
+        fields = ('comment created container container_config docker_version author '
+                  'config architecture variant os').split()
+        record.update((k,meta[k]) for k in fields if k in meta)
+        record['os'] = conf['os']
+        yield docker_json(record)
+        parent = current
+
+
+def check_inventory(files, used, conf, tag):
+    extra = files.keys() - used
+    if not extra:
+        return
+    # Classic Docker save writes a repositories map and one V1 JSON per layer.
+    # Accept only the complete byte-exact set. Never trust a blob's claimed role.
+    name, version = tag.rsplit(':', 1)
+    ids = conf['rootfs']['diff_ids']
+    check('repositories' in extra, 'unexpected archive members')
+    check(files['repositories'] == docker_json({name:{version:ids[-1][7:]}}) + b'\n',
+          'repositories mismatch')
+    extra.remove('repositories')
+    check(len(extra) == len(ids), 'compatibility record count')
+    for i, data in enumerate(v1_records(conf)):
+        path = 'blobs/sha256/' + digest(data)[7:]
+        check(path in extra and files[path] == data, f'compatibility record mismatch at layer {i}')
+        extra.remove(path)
+    check(not extra, 'extra blobs')
+
+
 def verify(file, base_ids, assets, release, expected_id):
     check(file.is_file() and not file.is_symlink() and file.stat().st_size <= LIMIT, 'archive size')
     raw = file.read_bytes()
@@ -117,7 +193,7 @@ def verify(file, base_ids, assets, release, expected_id):
                           and not item.mode & 0o022, 'layer ownership or duplicate')
                     found[name] = digest(payload)
             check(found == additions[i-len(base_ids)], 'added files')
-    check(used == files.keys(), 'extra blobs')
+    check_inventory(files, used, conf, tag)
     return {'archive':digest(raw),'manifest':descriptor['digest'],'config':expected_id,
             'assets':digest(assets),'release':digest(release),'source':REV}
 

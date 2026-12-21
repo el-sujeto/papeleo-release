@@ -38,4 +38,8 @@ A successful run produces one short-lived candidate archive plus manifests. Reco
 python3 -I verify.py ARTIFACT_DIRECTORY TRUSTED_BASE_IDS_JSON sha256:EXPECTED_CONFIG_HEX
 ~~~
 
-Compare every returned digest with the approved record and the static manifest with both job outputs. The verifier reads an uncompressed single-image Docker save archive with OCI metadata and plain or gzip layers. It never imports or runs the image. Internal consistency alone cannot authenticate a bundle. Review the final layer inventory and outstanding security findings before any release decision.
+Compare every returned digest with the approved record and the static manifest with both job outputs. The verifier reads an uncompressed single-image Docker save archive with OCI metadata and plain or gzip layers. It never imports or runs the image.
+
+The [Docker 28 classic exporter](https://github.com/moby/moby/blob/v28.0.4/image/tarexport/save.go#L412-L471) also emits a repositories map and V1 compatibility records outside the OCI graph. The verifier accepts this complete set only when the map matches the approved tag and top diff ID and every record matches the bytes reconstructed from the verified config and layer chain. Partial sets, unknown files and changed records fail. A different exporter layout requires review. Run `python3 -B test_verify.py` for offline regression checks.
+
+Internal consistency alone cannot authenticate a bundle. Review the final layer inventory and outstanding security findings before any release decision.
